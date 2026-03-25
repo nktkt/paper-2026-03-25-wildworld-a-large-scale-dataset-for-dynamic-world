@@ -130,8 +130,10 @@ class ActionFollowingScorer:
         """Check if any prediction segment matches the ground truth segment."""
         if self.mode == "rule":
             return self._rule_match(gt_seg, pred_segments)
+        elif self.mode == "llm":
+            return self._llm_match(gt_seg, pred_segments)
         else:
-            return self._rule_match(gt_seg, pred_segments)  # Fallback
+            return self._rule_match(gt_seg, pred_segments)
 
     def _rule_match(
         self, gt_seg: ActionSegment, pred_segments: list[ActionSegment]
@@ -157,6 +159,69 @@ class ActionFollowingScorer:
                 return True
 
         return False
+
+    def _llm_match(
+        self, gt_seg: ActionSegment, pred_segments: list[ActionSegment]
+    ) -> bool:
+        """LLM-based matching using an external judge model.
+
+        Uses category-specific prompts as described in Section 4.1.
+        Falls back to rule-based if API call fails.
+        """
+        if not self.api_key:
+            return self._rule_match(gt_seg, pred_segments)
+
+        # Find best overlapping prediction segment
+        best_pred = None
+        best_overlap = 0
+        for pred_seg in pred_segments:
+            overlap_start = max(gt_seg.start_frame, pred_seg.start_frame)
+            overlap_end = min(gt_seg.end_frame, pred_seg.end_frame)
+            overlap = max(0, overlap_end - overlap_start + 1)
+            if overlap > best_overlap:
+                best_overlap = overlap
+                best_pred = pred_seg
+
+        if best_pred is None or best_overlap == 0:
+            return False
+
+        # Category-specific prompt
+        prompts = {
+            "movement": (
+                "Compare these two movement actions from a game video:\n"
+                f"Ground truth: {gt_seg.category} action (bank={gt_seg.action_triplet[1]}, motion={gt_seg.action_triplet[2]})\n"
+                f"Predicted: {best_pred.category} action (bank={best_pred.action_triplet[1]}, motion={best_pred.action_triplet[2]})\n"
+                "Are they expressing the same type of movement? Answer YES or NO."
+            ),
+            "fast_displacement": (
+                "Compare these two fast displacement actions:\n"
+                f"Ground truth: {gt_seg.action_triplet}\n"
+                f"Predicted: {best_pred.action_triplet}\n"
+                "Are they the same type of evasion/dash? Answer YES or NO."
+            ),
+            "attack": (
+                "Compare these two attack actions from a game video:\n"
+                f"Ground truth: weapon={gt_seg.action_triplet[0]}, bank={gt_seg.action_triplet[1]}, motion={gt_seg.action_triplet[2]}\n"
+                f"Predicted: weapon={best_pred.action_triplet[0]}, bank={best_pred.action_triplet[1]}, motion={best_pred.action_triplet[2]}\n"
+                "Do they represent the same attack move? Answer YES or NO."
+            ),
+        }
+        prompt = prompts.get(gt_seg.category, prompts["attack"])
+
+        try:
+            from openai import OpenAI
+
+            client = OpenAI(api_key=self.api_key)
+            response = client.chat.completions.create(
+                model=self.judge_model,
+                messages=[{"role": "user", "content": prompt}],
+                max_tokens=10, temperature=0.0,
+            )
+            answer = (response.choices[0].message.content or "").strip().upper()
+            return answer.startswith("YES")
+        except Exception as e:
+            logger.warning("LLM judge failed, falling back to rule-based: %s", e)
+            return self._rule_match(gt_seg, pred_segments)
 
     @staticmethod
     def _segment_actions(
